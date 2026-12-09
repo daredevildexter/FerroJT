@@ -275,12 +275,11 @@ fn fps_text(fps: f32) -> String {
 }
 
 impl App {
-    /// Read `path` and rebuild the scene, the outliner and the camera fit.
+    /// Read `path` and add it to the scene, then rebuild the outliner and fit the camera.
     fn load(&mut self, path: &Path, camera: &mut ViewerCamera) {
-        // Every level of detail is loaded, not just the finest one: the viewer
-        // picks a tier per part from the area it covers on screen, which needs
-        // the coarse tiers to exist. `ferrojt::open` would keep only tier 0.
-        let model = match JtFile::open(path).map(|file| file.to_model_with_all_lods()) {
+        // Keep every level of detail: the viewer selects tiers based on screen
+        // size, which requires the coarse tiers to be available.
+        let incoming = match JtFile::open(path).map(|file| file.to_model_with_all_lods()) {
             Ok(model) => model,
             Err(err) => {
                 self.status = format!("{}: {err}", path.display());
@@ -288,33 +287,35 @@ impl App {
             }
         };
 
-        // JT stores its model space with +Z up; the orbit camera assumes +Y
-        // unless told otherwise.
-        let up = up_axis_of(&model);
-        self.up = up;
-        camera.set_up_axis(up);
+        // Add this file without altering its JT transforms or coordinates.
+        // On the first open, it becomes the scene model; later opens are appended.
+        if let Some(model) = self.model.as_mut() {
+            model.append(incoming);
+        } else {
+            self.model = Some(incoming);
+        }
+        let model = self.model.as_ref().expect("model was just loaded");
 
-        let decoded = meshes::build(&model);
+        // Use the combined model's up axis, retaining the first model's
+        // coordinate convention when later files are appended.
+        self.up = up_axis_of(model);
+        camera.set_up_axis(self.up);
+
+        // Rebuild the viewer from the combined model so all loaded files appear
+        // in the same viewport and outliner.
+        let decoded = meshes::build(model);
         let nodes = model.nodes.len();
         let meshes = model.meshes.len();
 
-        let mut viewer = ViewerScene::new(&model, &decoded);
-        // One directional light plus the window's ambient term is enough to read
-        // the shape; the materials carry the colours the file declares.
+        let mut viewer = ViewerScene::new(model, &decoded);
         viewer
             .root_mut()
             .add_light(Light::directional(Vec3::new(0.35, 0.5, -1.0).normalize()));
-        // The gradient is an ordinary scene node, so unlike a skybox it stays out
-        // of the outliner, the picker, the LOD stacks and the scene bounds. It
-        // lives on the camera, which is what moves it — see [`ViewerCamera`].
         let backdrop = backdrop::Backdrop::new(viewer.root_mut());
 
         self.path = Some(path.to_path_buf());
-        self.model = Some(model);
         self.decoded = decoded;
         self.viewer = viewer;
-        // Only the top levels start open: a server assembly has thousands of rows
-        // and twenty levels, and opening all of them shows nothing but a scrollbar.
         self.viewer.collapse_below(TREE_OPEN_LEVEL);
         self.filter.clear();
         self.renaming = None;
@@ -322,7 +323,7 @@ impl App {
         self.status = format!(
             "{} · {nodes} nodes · {meshes} meshes",
             path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string())
         );
         self.lod_status = lod_summary(&self.viewer, self.viewer.total_triangle_count());
