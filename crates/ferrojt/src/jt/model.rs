@@ -912,6 +912,24 @@ fn build_node(
     // so it travels in `extras` and no exporter emits it.
     out.extras = node_properties(graph, node);
 
+    // A `Partition` other than the root is how an assembly refers to a part that
+    // lives in a file of its own: the node carries that file's name and nothing
+    // below it. Keep the name so a consumer that can reach the other file knows
+    // what belongs here (see `Model::external_references`).
+    if let Node::Partition(partition) = node {
+        if graph.root != Some(pos) && !partition.file_name.is_empty() {
+            let mut extras = match out.extras.take() {
+                Some(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+            extras.insert(
+                model::EXTERNAL_FILE_KEY.to_owned(),
+                serde_json::Value::String(partition.file_name.clone()),
+            );
+            out.extras = Some(serde_json::Value::Object(extras));
+        }
+    }
+
     let drawn = match (node, filter) {
         (Node::Part(_), Some(filter)) => filter.keeps(&graph.layers_of(node)),
         _ => true,
@@ -1910,6 +1928,43 @@ mod tests {
             lsg: Some(graph),
             offsets: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn a_partition_below_the_root_keeps_the_name_of_its_file() {
+        // An assembly refers to a part stored in another file through a
+        // partition node. The model must remember the file name, with whatever
+        // path the exporting machine wrote, and only for that node: the root
+        // partition names the file being read, not a reference.
+        let mut file = fixture(None, None);
+        let reference = r"D:\export\Children\bolt.jt";
+        file.lsg.as_mut().expect("the fixture has a graph").nodes[4].node =
+            Node::Partition(Partition {
+                base: Group {
+                    name: "bolt".to_owned(),
+                    ..Group::default()
+                },
+                file_name: reference.to_owned(),
+                up_axis: 0,
+                flags: 0,
+                bounds: [0.0; 6],
+                area: 0.0,
+                counts: [0; 6],
+                untransformed_bounds: None,
+                name: "bolt".to_owned(),
+                children: Vec::new(),
+            });
+
+        let model = file.to_model();
+        let bolt = node_index(&model, "bolt");
+        assert_eq!(
+            model.external_references(),
+            vec![(bolt, reference.to_owned())]
+        );
+
+        let root = node_index(&model, "root");
+        let extras = model.nodes[root].extras.as_ref();
+        assert!(extras.is_none_or(|e| e.get(model::EXTERNAL_FILE_KEY).is_none()));
     }
 
     #[test]

@@ -17,10 +17,12 @@ mod details;
 mod lod;
 mod meshes;
 mod picking;
+mod resolve;
 mod scene;
 mod tree;
 mod trihedron;
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -36,9 +38,19 @@ use kiss3d::event::{Action as EventAction, Key, MouseButton, WindowEvent};
 use kiss3d::light::Light;
 use kiss3d::prelude::{Vec2, Vec3};
 use kiss3d::window::Window;
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 use crate::camera::ViewerCamera;
 use crate::scene::ViewerScene;
+
+/// What an open action does with the scene that is already on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMode {
+    /// Close the current scene and start a fresh one with the new files.
+    NewScene,
+    /// Keep the current scene and add the new files to it.
+    AddToScene,
+}
 
 /// Height of the toolbar strip, in logical points.
 const TOOLBAR: f32 = 34.0;
@@ -145,9 +157,33 @@ struct Commands {
 }
 
 /// Everything that survives a frame.
+/// The part files an assembly refers to, as far as this scene has found them.
+///
+/// It lives as long as the scene: opening into a new scene starts it afresh,
+/// adding to a scene keeps it, so a part already loaded for one assembly is
+/// shared by a second assembly that names the same file.
+#[derive(Default)]
+struct Parts {
+    /// Every `.jt` file found below the folders searched so far, by file name.
+    index: HashMap<String, PathBuf>,
+    /// Folders already searched.
+    scanned: HashSet<PathBuf>,
+    /// Part files already read, with the root nodes they added to the model.
+    loaded: HashMap<PathBuf, Vec<usize>>,
+    /// Part files that could not be read; they are not tried a second time.
+    failed: HashSet<PathBuf>,
+}
+
+/// Safety stop for the number of references followed in one open action.
+const MAX_PART_LINKS: usize = 50_000;
+
 struct App {
-    /// File currently on screen.
+    /// File opened last.
     path: Option<PathBuf>,
+    /// How many files are combined in the scene on screen.
+    file_count: usize,
+    /// Part files pulled in for the assemblies of the scene.
+    parts: Parts,
     /// Neutral model behind the scene, kept for its counts and up axis.
     model: Option<Model>,
     /// Decoded geometry, indexed like `Model::meshes`.
@@ -184,13 +220,15 @@ impl Default for App {
     fn default() -> Self {
         Self {
             path: None,
+            file_count: 0,
+            parts: Parts::default(),
             model: None,
             decoded: Vec::new(),
             viewer: ViewerScene::default(),
             filter: String::new(),
             renaming: None,
             up: Vec3::Z,
-            status: String::from("Drag and drop a .jt file, or press Open."),
+            status: String::from("Drag and drop one or more .jt files, or press Open."),
             lod_status: String::new(),
             show_lod: false,
             tree_width: tree::DEFAULT_WIDTH,
@@ -275,34 +313,171 @@ fn fps_text(fps: f32) -> String {
 }
 
 impl App {
-    /// Read `path` and add it to the scene, then rebuild the outliner and fit the camera.
-    fn load(&mut self, path: &Path, camera: &mut ViewerCamera) {
-        // Keep every level of detail: the viewer selects tiers based on screen
-        // size, which requires the coarse tiers to be available.
-        let incoming = match JtFile::open(path).map(|file| file.to_model_with_all_lods()) {
-            Ok(model) => model,
-            Err(err) => {
-                self.status = format!("{}: {err}", path.display());
-                return;
+    /// Open one or more files, asking first what to do with a scene that is
+    /// already on screen.
+    ///
+    /// This is the single entry point for the command line, the toolbar's Open
+    /// button and drag and drop, so all three behave the same way:
+    ///
+    /// * nothing loaded yet: no question, every file goes into one new scene;
+    /// * a scene is loaded: a dialog offers *add to the current scene*,
+    ///   *open in a new scene* or *cancel*, once for the whole batch.
+    fn open_paths(&mut self, paths: Vec<PathBuf>, camera: &mut ViewerCamera) {
+        if paths.is_empty() {
+            return;
+        }
+        let mode = if self.model.is_some() {
+            match ask_open_mode(paths.len()) {
+                Some(mode) => mode,
+                // Cancel: leave the scene exactly as it is.
+                None => return,
             }
+        } else {
+            OpenMode::NewScene
         };
 
-        // Add this file without altering its JT transforms or coordinates.
-        // On the first open, it becomes the scene model; later opens are appended.
-        if let Some(model) = self.model.as_mut() {
-            model.append(incoming);
-        } else {
-            self.model = Some(incoming);
+        // The first file that opens successfully replaces the old scene in
+        // `NewScene` mode; every later one is appended to it. A file that fails
+        // to read must not wipe the scene, so the flag is cleared only on success.
+        let mut replace = mode == OpenMode::NewScene;
+        let mut loaded: Vec<&Path> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for path in &paths {
+            match self.ingest(path, replace) {
+                Ok(()) => {
+                    replace = false;
+                    loaded.push(path);
+                    // An assembly names its parts; look for them next to it and
+                    // below it. `parent()` of a bare name is empty, meaning ".".
+                    let dir = match path.parent() {
+                        Some(dir) if !dir.as_os_str().is_empty() => dir,
+                        _ => Path::new("."),
+                    };
+                    failures.extend(self.resolve_parts(dir));
+                }
+                Err(message) => failures.push(message),
+            }
         }
-        let model = self.model.as_ref().expect("model was just loaded");
 
-        // Use the combined model's up axis, retaining the first model's
-        // coordinate convention when later files are appended.
+        if loaded.is_empty() {
+            // Nothing could be read; keep the scene and say why.
+            if let Some(first) = failures.first() {
+                self.status = first.clone();
+            }
+            return;
+        }
+        self.rebuild(&loaded, camera);
+        if !failures.is_empty() {
+            self.status = format!(
+                "{} · {} failed: {}",
+                self.status,
+                failures.len(),
+                failures[0]
+            );
+        }
+    }
+
+    /// Read `path` into the neutral model: `replace` starts a new model with it,
+    /// otherwise it is appended to the one that is loaded. On an error nothing
+    /// changes and the message names the file.
+    fn ingest(&mut self, path: &Path, replace: bool) -> Result<(), String> {
+        // Keep every level of detail: the viewer selects tiers based on screen
+        // size, which requires the coarse tiers to be available.
+        let incoming = JtFile::open(path)
+            .map(|file| file.to_model_with_all_lods())
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+
+        match self.model.as_mut() {
+            // Appended without altering the JT transforms or coordinates.
+            Some(model) if !replace => {
+                model.append(incoming);
+                self.file_count += 1;
+            }
+            _ => {
+                self.model = Some(incoming);
+                self.file_count = 1;
+                // A new scene knows nothing of the parts of the old one.
+                self.parts = Parts::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Pull in the part files the assemblies of the scene refer to.
+    ///
+    /// `dir` is the folder of the file that was just added. It is searched,
+    /// subfolders included, for `.jt` files; every unresolved reference of the
+    /// model is matched by file name against everything found so far. Each part
+    /// is read once and linked below every node that names it. A part can be an
+    /// assembly itself, so the loop runs until nothing new is resolved.
+    ///
+    /// Returns one message per part file that was found but could not be read.
+    /// References that match no file stay in the model and are reported by
+    /// [`App::rebuild`].
+    fn resolve_parts(&mut self, dir: &Path) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.parts.scanned.insert(dir.to_path_buf()) {
+            for (key, path) in resolve::index_folder(dir) {
+                self.parts.index.entry(key).or_insert(path);
+            }
+        }
+
+        let mut given_up: HashSet<usize> = HashSet::new();
+        let mut links = 0usize;
+        while let Some(model) = self.model.as_mut() {
+            let pending: Vec<(usize, String)> = model
+                .external_references()
+                .into_iter()
+                .filter(|(node, _)| !given_up.contains(node))
+                .collect();
+            if pending.is_empty() || links >= MAX_PART_LINKS {
+                break;
+            }
+            for (node, name) in pending {
+                links += 1;
+                let Some(path) = self.parts.index.get(&resolve::key_of(&name)).cloned() else {
+                    // Nothing of that name is below the folders searched.
+                    given_up.insert(node);
+                    continue;
+                };
+                if self.parts.failed.contains(&path) {
+                    given_up.insert(node);
+                    continue;
+                }
+                let roots = match self.parts.loaded.get(&path) {
+                    Some(roots) => roots.clone(),
+                    None => match JtFile::open(&path).map(|file| file.to_model_with_all_lods()) {
+                        Ok(part) => {
+                            let roots = model.import_external(part);
+                            self.parts.loaded.insert(path.clone(), roots.clone());
+                            roots
+                        }
+                        Err(err) => {
+                            problems.push(format!("{}: {err}", path.display()));
+                            self.parts.failed.insert(path);
+                            given_up.insert(node);
+                            continue;
+                        }
+                    },
+                };
+                model.link_external(node, &roots);
+            }
+        }
+        problems
+    }
+
+    /// Rebuild the kiss3d scene, the outliner and the camera fit from
+    /// `self.model`. Called once per open action, however many files it added,
+    /// so a batch of ten files decodes the geometry once and not ten times.
+    fn rebuild(&mut self, loaded: &[&Path], camera: &mut ViewerCamera) {
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+
+        // The combined model keeps the up axis of the first file loaded into it.
         self.up = up_axis_of(model);
         camera.set_up_axis(self.up);
 
-        // Rebuild the viewer from the combined model so all loaded files appear
-        // in the same viewport and outliner.
         let decoded = meshes::build(model);
         let nodes = model.nodes.len();
         let meshes = model.meshes.len();
@@ -313,19 +488,52 @@ impl App {
             .add_light(Light::directional(Vec3::new(0.35, 0.5, -1.0).normalize()));
         let backdrop = backdrop::Backdrop::new(viewer.root_mut());
 
-        self.path = Some(path.to_path_buf());
+        self.path = loaded.last().map(|path| path.to_path_buf());
         self.decoded = decoded;
         self.viewer = viewer;
         self.viewer.collapse_below(TREE_OPEN_LEVEL);
         self.filter.clear();
         self.renaming = None;
         self.show_lod = !self.viewer.lod_groups().is_empty();
-        self.status = format!(
-            "{} · {nodes} nodes · {meshes} meshes",
+        let name_of = |path: &Path| {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string())
-        );
+        };
+        // Name the file when the scene holds just one, count them otherwise.
+        let what = match (self.file_count, loaded.last()) {
+            (1, Some(only)) => name_of(only),
+            (count, _) => format!("{count} files"),
+        };
+        self.status = format!("{what} · {nodes} nodes · {meshes} meshes");
+        if !self.parts.loaded.is_empty() {
+            self.status = format!(
+                "{what} + {} part files · {nodes} nodes · {meshes} meshes",
+                self.parts.loaded.len()
+            );
+        }
+        // References nobody answered: the assembly names a file that is not in
+        // its folder or below it.
+        let missing: BTreeSet<String> = model
+            .external_references()
+            .into_iter()
+            .map(|(_, name)| resolve::key_of(&name))
+            .collect();
+        if !missing.is_empty() {
+            let shown: Vec<&str> = missing.iter().take(3).map(String::as_str).collect();
+            let more = missing.len() - shown.len();
+            self.status = format!(
+                "{} · {} part files not found: {}{}",
+                self.status,
+                missing.len(),
+                shown.join(", "),
+                if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                }
+            );
+        }
         self.lod_status = lod_summary(&self.viewer, self.viewer.total_triangle_count());
 
         camera.set_backdrop(Some(backdrop));
@@ -527,9 +735,10 @@ async fn main() {
         viewport: Viewport::of(&window, tree::DEFAULT_WIDTH),
         ..App::default()
     };
-    if let Some(arg) = std::env::args().nth(1) {
-        app.load(Path::new(&arg), &mut camera);
-    }
+    // Every file named on the command line goes into one scene; nothing is on
+    // screen yet, so there is nothing to ask.
+    let startup: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    app.open_paths(startup, &mut camera);
 
     while window.render_3d(app.viewer.root_mut(), &mut camera).await {
         app.viewport = Viewport::of(&window, app.tree_width);
@@ -569,10 +778,11 @@ async fn main() {
             app.viewer.set_selected(hit);
         }
 
-        // Only the first dropped file is opened: a drop of several files would
-        // otherwise load them all into one scene.
-        if let Some(path) = window.dropped_files().into_iter().next() {
-            app.load(&path, &mut camera);
+        // Every dropped file counts. If a scene is already open the user is
+        // asked once whether the whole drop is added to it or starts a new one.
+        let dropped = window.dropped_files();
+        if !dropped.is_empty() {
+            app.open_paths(dropped, &mut camera);
         }
 
         // Pick a tier per part from the area it covers on screen. This runs
@@ -714,8 +924,8 @@ async fn main() {
             app.refresh_lod_status();
         }
         if commands.open {
-            if let Some(path) = pick_file() {
-                app.load(&path, &mut camera);
+            if let Some(paths) = pick_files() {
+                app.open_paths(paths, &mut camera);
             }
         }
         if commands.exit {
@@ -885,12 +1095,41 @@ fn outliner_resize(ctx: &egui::Context, screen: Rect, outliner: Rect, width: f32
     (next != width).then_some(next)
 }
 
-/// Native file dialog for the toolbar button.
-fn pick_file() -> Option<PathBuf> {
+/// Native file dialog for the toolbar button; several files can be selected.
+fn pick_files() -> Option<Vec<PathBuf>> {
     rfd::FileDialog::new()
-        .set_title("Open a JT file")
+        .set_title("Open JT files")
         .add_filter("JT", &["jt"])
-        .pick_file()
+        .pick_files()
+}
+
+/// Ask what to do with the scene that is already open.
+///
+/// The three standard buttons are used on purpose: custom button labels only
+/// work on Windows when rfd is built with its `common-controls-v6` feature, so
+/// the text says what each standard button does. `None` means cancel.
+fn ask_open_mode(count: usize) -> Option<OpenMode> {
+    let these = if count == 1 {
+        "this file".to_string()
+    } else {
+        format!("these {count} files")
+    };
+    let answer = MessageDialog::new()
+        .set_level(MessageLevel::Info)
+        .set_title("A scene is already open")
+        .set_description(format!(
+            "Where should {these} go?\n\n\
+             Yes - add to the current scene\n\
+             No - open in a new scene (the current scene is closed)\n\
+             Cancel - do nothing"
+        ))
+        .set_buttons(MessageButtons::YesNoCancel)
+        .show();
+    match answer {
+        MessageDialogResult::Yes => Some(OpenMode::AddToScene),
+        MessageDialogResult::No => Some(OpenMode::NewScene),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1140,5 +1379,101 @@ mod tests {
         assert_eq!(fps_text(0.0), "-- fps");
         assert_eq!(fps_text(59.6), "60 fps");
         assert_eq!(fps_text(144.4), "144 fps");
+    }
+
+    /// Where the sample part files of the NIST test suite live.
+    fn nist_sample(name: &str) -> Option<PathBuf> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/ExampleFiles/NIST")
+            .join(name);
+        // A checkout without Git LFS holds a small pointer text instead of the
+        // file; there is nothing to read then and the test has nothing to say.
+        let head = std::fs::read(&path).ok()?;
+        (!head.starts_with(b"version https://git-lfs")).then_some(path)
+    }
+
+    /// A node of an assembly that stands for a part kept in a file of its own.
+    fn placeholder(file: &str) -> ferrojt::model::Node {
+        ferrojt::model::Node {
+            kind: Some("Partition".to_owned()),
+            extras: Some(serde_json::json!({ ferrojt::model::EXTERNAL_FILE_KEY: file })),
+            ..ferrojt::model::Node::default()
+        }
+    }
+
+    #[test]
+    fn the_parts_of_an_assembly_are_found_in_a_children_folder() {
+        let (Some(cover), Some(plate)) = (
+            nist_sample("nist-mtc-cover.jt"),
+            nist_sample("nist-mtc-plate.jt"),
+        ) else {
+            return;
+        };
+        // Parent/assy.jt (not needed: the model is built by hand below) and
+        // Parent/Children/<parts>, the layout of the report that asked for this.
+        let parent = std::env::temp_dir().join(format!("ferrojt-assembly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let children = parent.join("Children");
+        std::fs::create_dir_all(&children).unwrap();
+        std::fs::copy(&cover, children.join("nist-mtc-cover.jt")).unwrap();
+        std::fs::copy(&plate, children.join("nist-mtc-plate.jt")).unwrap();
+
+        let cover_meshes = JtFile::open(&cover)
+            .unwrap()
+            .to_model_with_all_lods()
+            .meshes
+            .len();
+        let plate_meshes = JtFile::open(&plate)
+            .unwrap()
+            .to_model_with_all_lods()
+            .meshes
+            .len();
+
+        // The assembly names its parts the way the exporting machine knew them:
+        // a Windows path, another case, a relative path, one part used twice,
+        // and one part that is not on disk at all.
+        let mut assembly = Model::new();
+        let names = [
+            r"C:\export\parts\NIST-MTC-Cover.JT",
+            "./Children/nist-mtc-plate.jt",
+            "nist-mtc-plate.jt",
+            "no-such-part.jt",
+        ];
+        let nodes: Vec<usize> = names
+            .iter()
+            .map(|name| assembly.push_node(placeholder(name)))
+            .collect();
+        let root = assembly.push_node(ferrojt::model::Node {
+            children: nodes.clone(),
+            ..ferrojt::model::Node::default()
+        });
+        assembly.default_scene_mut().roots.push(root);
+
+        let mut app = App {
+            model: Some(assembly),
+            ..App::default()
+        };
+        let problems = app.resolve_parts(&parent);
+        let _ = std::fs::remove_dir_all(&parent);
+
+        assert!(problems.is_empty(), "{problems:?}");
+        let model = app.model.as_ref().unwrap();
+
+        // Only the part that is not on disk is still unresolved.
+        assert_eq!(
+            model.external_references(),
+            vec![(nodes[3], "no-such-part.jt".to_owned())]
+        );
+        // Each part file was read once, however often the assembly names it.
+        assert_eq!(app.parts.loaded.len(), 2);
+        assert_eq!(model.meshes.len(), cover_meshes + plate_meshes);
+        // Both uses of the plate share one subtree.
+        assert_eq!(
+            model.nodes[nodes[1]].children,
+            model.nodes[nodes[2]].children
+        );
+        assert_eq!(model.nodes[nodes[0]].children.len(), 1);
+        // The parts are reached through the assembly, not as scenes of their own.
+        assert_eq!(model.scenes.len(), 1);
     }
 }

@@ -11,4 +11,4 @@ pub use bounds::Aabb;
 pub use format::Format;
 pub use geometry::{Accessors, Attribute, BufferBlock, ComponentType, Mesh, Primitive, Topology};
 pub use material::{Channel, Material, Texture};
-pub use scene::{Instance, Model, Node, Scene, Transform};
+pub use scene::{EXTERNAL_FILE_KEY, Instance, Model, Node, Scene, Transform};

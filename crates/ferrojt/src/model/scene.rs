@@ -48,6 +48,10 @@ impl Transform {
     }
 }
 
+/// Key in [`Node::extras`] under which a reader records the name of the file a
+/// node stands for, when the node's content is stored outside the file read.
+pub const EXTERNAL_FILE_KEY: &str = "external_file";
+
 /// A reference to a mesh, possibly with per instance overrides.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
@@ -297,6 +301,56 @@ impl Model {
         self.push_material(material)
     }
 
+    /// Nodes that stand for a part stored in another file and have nothing
+    /// below them yet, as `(node index, file name as the assembly stores it)`.
+    ///
+    /// A JT assembly refers to each part file by name through a partition node;
+    /// the reader keeps that name in [`EXTERNAL_FILE_KEY`] of the node's extras.
+    /// Once [`Model::link_external`] has hung the part under the node it no
+    /// longer appears here, so a caller can loop until the list is empty.
+    pub fn external_references(&self) -> Vec<(usize, String)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.children.is_empty())
+            .filter_map(|(index, node)| {
+                let name = node.extras.as_ref()?.get(EXTERNAL_FILE_KEY)?.as_str()?;
+                Some((index, name.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Add `other` to this model as the content of a referenced file and return
+    /// the indices of its root nodes.
+    ///
+    /// Unlike [`Model::append`] the incoming scenes are dropped: the roots are
+    /// meant to hang below an assembly node through [`Model::link_external`], and
+    /// a scene entry would draw them a second time at the origin. Call it once
+    /// per file, then link the roots under every node that refers to the file.
+    pub fn import_external(&mut self, other: Model) -> Vec<usize> {
+        let node_base = self.nodes.len();
+        let scene_count = self.scenes.len();
+        let roots: Vec<usize> = other
+            .scenes
+            .iter()
+            .flat_map(|scene| scene.roots.iter().map(move |root| root + node_base))
+            .collect();
+        self.append(other);
+        self.scenes.truncate(scene_count);
+        roots
+    }
+
+    /// Hang `roots` (from [`Model::import_external`]) below `node`.
+    ///
+    /// The roots keep their own transforms, so a part is placed by the node it
+    /// is linked under. Linking the same roots below several nodes shares the
+    /// subtree instead of copying it.
+    pub fn link_external(&mut self, node: usize, roots: &[usize]) {
+        if let Some(target) = self.nodes.get_mut(node) {
+            target.children.extend_from_slice(roots);
+        }
+    }
+
     /// Total number of triangles across all meshes, when index counts are known.
     pub fn triangle_count(&self) -> usize {
         self.meshes
@@ -356,5 +410,60 @@ mod tests {
         model.default_scene_mut().roots.push(root);
         assert_eq!(model.nodes.len(), 1);
         assert_eq!(model.scenes[0].roots, vec![root]);
+    }
+
+    /// A part file is loaded once and linked under every node that names it.
+    #[test]
+    fn an_external_part_is_linked_under_its_placeholder() {
+        // An assembly: a root with two placeholders that name the same part file.
+        let mut assembly = Model::new();
+        let placeholder = |name: &str| Node {
+            kind: Some("Partition".to_owned()),
+            extras: Some(serde_json::json!({ EXTERNAL_FILE_KEY: name })),
+            ..Node::default()
+        };
+        let first = assembly.push_node(placeholder("screw.jt"));
+        let second = assembly.push_node(placeholder("C:\\cad\\screw.jt"));
+        let root = assembly.push_node(Node {
+            children: vec![first, second],
+            ..Node::default()
+        });
+        assembly.default_scene_mut().roots.push(root);
+
+        let unresolved = assembly.external_references();
+        assert_eq!(
+            unresolved,
+            vec![
+                (first, "screw.jt".to_owned()),
+                (second, "C:\\cad\\screw.jt".to_owned())
+            ]
+        );
+
+        // The part file: one root node with one child.
+        let mut part = Model::new();
+        let leaf = part.push_node(Node::default());
+        let part_root = part.push_node(Node {
+            children: vec![leaf],
+            ..Node::default()
+        });
+        part.default_scene_mut().roots.push(part_root);
+
+        let scenes = assembly.scenes.len();
+        let nodes = assembly.nodes.len();
+        let roots = assembly.import_external(part);
+
+        // The part is stored once, its roots are rebased, and no scene is added.
+        assert_eq!(roots, vec![nodes + part_root]);
+        assert_eq!(assembly.nodes.len(), nodes + 2);
+        assert_eq!(assembly.scenes.len(), scenes);
+
+        assembly.link_external(first, &roots);
+        assert_eq!(assembly.external_references().len(), 1);
+        assembly.link_external(second, &roots);
+        assert!(assembly.external_references().is_empty());
+        assert_eq!(
+            assembly.nodes[first].children,
+            assembly.nodes[second].children
+        );
     }
 }
