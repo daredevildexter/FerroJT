@@ -503,12 +503,17 @@ impl ViewerScene {
     ///
     /// Selecting in the viewport has to be visible in the outliner too, so every
     /// closed branch above the row is opened before it becomes the selection.
+    ///
+    /// A part is not one shape but a branch (a part, its level-of-detail span,
+    /// its tiers), so the highlight covers every row below the selected one.
     pub fn set_selected(&mut self, id: Option<usize>) {
         if self.selected == id {
             return;
         }
         if let Some(previous) = self.selected.take() {
-            self.recolor(previous);
+            for row in subtree_rows(&self.child_rows, previous) {
+                self.recolor(row);
+            }
         }
         let Some(id) = id else {
             self.selected = None;
@@ -520,12 +525,30 @@ impl ViewerScene {
             parent = self.rows.get(p).and_then(|row| row.parent);
         }
         self.selected = Some(id);
-        let Some(slot) = self.slots.get(id) else {
-            return;
-        };
-        for drawable in slot.drawables.clone() {
-            drawable.clone().set_color(HIGHLIGHT);
+        for row in subtree_rows(&self.child_rows, id) {
+            let Some(slot) = self.slots.get(row) else {
+                continue;
+            };
+            for drawable in slot.drawables.clone() {
+                drawable.clone().set_color(HIGHLIGHT);
+            }
         }
+    }
+
+    /// The row of the part that `id` belongs to.
+    ///
+    /// A click lands on a shape, but what a person means is the part it is a
+    /// piece of, so this climbs to the nearest `Part` row at or above `id`. A
+    /// row with no part above it (a glTF mesh, say) stands for itself.
+    pub fn part_of(&self, id: usize) -> usize {
+        part_row(&self.rows, id)
+    }
+
+    /// `true` when `id` or any row below it carries geometry.
+    pub fn has_geometry(&self, id: usize) -> bool {
+        subtree_rows(&self.child_rows, id)
+            .into_iter()
+            .any(|row| self.slots.get(row).is_some_and(|slot| slot.triangles > 0))
     }
 
     /// The currently selected row.
@@ -785,6 +808,32 @@ fn drawn_triangle_count(
 /// Direct child rows of `id` in a row tree.
 fn children_of(child_rows: &[Vec<usize>], id: usize) -> &[usize] {
     child_rows.get(id).map_or(&[], |v| v.as_slice())
+}
+
+/// The nearest `Part` row at or above `id`, or `id` itself when none encloses it.
+///
+/// Only a leaf part owns shapes in a JT file, so the first `Part` met on the way
+/// up from a shape is the individual part and not the assembly around it.
+fn part_row(rows: &[Row], id: usize) -> usize {
+    let mut current = Some(id);
+    while let Some(row) = current.and_then(|index| rows.get(index)) {
+        if row.kind == "Part" {
+            return row.id;
+        }
+        current = row.parent;
+    }
+    id
+}
+
+/// `id` and every row below it.
+fn subtree_rows(child_rows: &[Vec<usize>], id: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack = vec![id];
+    while let Some(next) = stack.pop() {
+        out.push(next);
+        stack.extend(children_of(child_rows, next).iter().copied());
+    }
+    out
 }
 
 /// The branches to close so that only the levels up to `level` are open.
@@ -1095,5 +1144,51 @@ mod tests {
         );
         // Deeper than the tree: nothing is closed.
         assert!(collapsed_below(&rows, &child_rows, 9).is_empty());
+    }
+
+    /// Rows of an assembly: `0` assembly > `1` part > `2` span > `3` tier > `4` shape,
+    /// plus `5`, a bare shape with no part above it.
+    fn part_rows() -> (Vec<Row>, Vec<Vec<usize>>) {
+        let row = |id: usize, parent: Option<usize>, kind: &str| Row {
+            id,
+            node: id,
+            parent,
+            depth: 0,
+            name: format!("row{id}"),
+            kind: kind.to_owned(),
+            has_children: false,
+            instances: 0,
+        };
+        let rows = vec![
+            row(0, None, "Part"),
+            row(1, Some(0), "Part"),
+            row(2, Some(1), "RangeLOD"),
+            row(3, Some(2), "Group"),
+            row(4, Some(3), "Shape"),
+            row(5, None, "Shape"),
+        ];
+        let child_rows = vec![vec![1], vec![2], vec![3], vec![4], vec![], vec![]];
+        (rows, child_rows)
+    }
+
+    #[test]
+    fn a_click_on_a_shape_selects_the_part_that_owns_it() {
+        let (rows, _) = part_rows();
+        // The innermost part, not the assembly (a part too) around it.
+        assert_eq!(part_row(&rows, 4), 1);
+        assert_eq!(part_row(&rows, 3), 1);
+        assert_eq!(part_row(&rows, 1), 1);
+        assert_eq!(part_row(&rows, 0), 0);
+        // Nothing above it: the shape stands for itself.
+        assert_eq!(part_row(&rows, 5), 5);
+    }
+
+    #[test]
+    fn a_subtree_holds_the_row_and_everything_below_it() {
+        let (_, child_rows) = part_rows();
+        let mut part = subtree_rows(&child_rows, 1);
+        part.sort_unstable();
+        assert_eq!(part, vec![1, 2, 3, 4]);
+        assert_eq!(subtree_rows(&child_rows, 5), vec![5]);
     }
 }

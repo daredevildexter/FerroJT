@@ -14,6 +14,7 @@
 mod backdrop;
 mod camera;
 mod details;
+mod export;
 mod lod;
 mod meshes;
 mod picking;
@@ -154,6 +155,8 @@ struct Commands {
     lod: bool,
     /// The About button was clicked.
     about: bool,
+    /// The Export GLB button was clicked.
+    export: bool,
 }
 
 /// Everything that survives a frame.
@@ -313,6 +316,37 @@ fn fps_text(fps: f32) -> String {
 }
 
 impl App {
+    /// Ask where to save the selected part and write it there as a GLB file.
+    ///
+    /// The outcome goes to the status line of the toolbar.
+    fn export_selected(&mut self) {
+        let (Some(model), Some(id)) = (self.model.as_ref(), self.viewer.selected()) else {
+            return;
+        };
+        let Some(row) = self.viewer.row(id) else {
+            return;
+        };
+        let (node, name) = (row.node, row.name.clone());
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export part as GLB")
+            .add_filter("glTF binary", &["glb"])
+            .set_file_name(export::file_name_for(&name));
+        if let Some(folder) = self.path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        self.status = match export::export_glb(model, node, &path) {
+            Ok(triangles) => format!(
+                "Exported {name}: {triangles} triangles to {}",
+                path.display()
+            ),
+            Err(err) => format!("Export failed: {err}"),
+        };
+    }
+
     /// Open one or more files, asking first what to do with a scene that is
     /// already on screen.
     ///
@@ -823,6 +857,20 @@ async fn main() {
                         if ui.button("View All").clicked() {
                             commands.fit = true;
                         }
+                        let can_export = app
+                            .viewer
+                            .selected()
+                            .is_some_and(|id| app.viewer.has_geometry(id));
+                        if ui
+                            .add_enabled(can_export, egui::Button::new("Export GLB"))
+                            .on_hover_text(
+                                "Click a part in the 3D view or the outliner, \
+                                 then save it as a .glb file",
+                            )
+                            .clicked()
+                        {
+                            commands.export = true;
+                        }
                         if ui.button("Exit").clicked() {
                             commands.exit = true;
                         }
@@ -927,6 +975,9 @@ async fn main() {
             if let Some(paths) = pick_files() {
                 app.open_paths(paths, &mut camera);
             }
+        }
+        if commands.export {
+            app.export_selected();
         }
         if commands.exit {
             window.close();

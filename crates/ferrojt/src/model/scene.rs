@@ -1,5 +1,7 @@
 //! Scene hierarchy: model, scenes, nodes, transforms and instances.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use super::{Aabb, Accessors, Material, Mesh, Primitive, Texture, Topology};
@@ -351,6 +353,212 @@ impl Model {
         }
     }
 
+    /// Copy one node and everything below it into a model of its own.
+    ///
+    /// The result holds only what the subtree uses: the meshes its instances
+    /// point at, the materials and textures those need, and just the attribute
+    /// and buffer data behind them, so exporting it writes one part and not the
+    /// whole assembly it came from. Every index is rebased. The new model has a
+    /// single scene whose only root is the copy of `root`, and it keeps the
+    /// unit and the up axis of this model.
+    ///
+    /// The node keeps its own transform but none of its ancestors', so a part
+    /// comes out in its own coordinates, not at its place in the assembly.
+    ///
+    /// A model read with every level of detail holds each part once per tier.
+    /// With `finest_lod_only` a `RangeLOD` or `LOD` node keeps only its first
+    /// child that holds geometry, which is the finest tier, the same rule
+    /// [`JtFile::to_model`](crate::jt::JtFile::to_model) applies.
+    ///
+    /// Returns `None` when `root` is not a node of this model.
+    pub fn extract_subtree(&self, root: usize, finest_lod_only: bool) -> Option<Model> {
+        if root >= self.nodes.len() {
+            return None;
+        }
+
+        // The nodes to keep, parents before children, in the order of the walk.
+        let mut nodes = Remap::default();
+        let mut stack = vec![root];
+        while let Some(index) = stack.pop() {
+            if nodes.contains(index) {
+                continue;
+            }
+            nodes.add(index);
+            let children = self.kept_children(index, finest_lod_only);
+            stack.extend(children.into_iter().rev());
+        }
+
+        // Everything those nodes reach, numbered in the order it is met.
+        let mut meshes = Remap::default();
+        let mut materials = Remap::default();
+        for &index in &nodes.order {
+            for instance in &self.nodes[index].instances {
+                if instance.mesh < self.meshes.len() {
+                    meshes.add(instance.mesh);
+                    if let Some(material) = instance.material.filter(|m| *m < self.materials.len())
+                    {
+                        materials.add(material);
+                    }
+                }
+            }
+        }
+        let mut attributes = Remap::default();
+        for &index in &meshes.order {
+            for primitive in &self.meshes[index].primitives {
+                let used = primitive
+                    .attributes
+                    .iter()
+                    .copied()
+                    .chain(primitive.indices);
+                for attribute in used.filter(|a| *a < self.accessors.attributes.len()) {
+                    attributes.add(attribute);
+                }
+                if let Some(material) = primitive.material.filter(|m| *m < self.materials.len()) {
+                    materials.add(material);
+                }
+            }
+        }
+        let mut textures = Remap::default();
+        for &index in &materials.order {
+            let material = &self.materials[index];
+            let used = [
+                material.base_color.texture,
+                material.metallic.texture,
+                material.roughness.texture,
+                material.emissive.texture,
+                material.occlusion,
+                material.normal,
+                material.emissive_texture,
+            ];
+            for texture in used.into_iter().flatten() {
+                if texture < self.textures.len() {
+                    textures.add(texture);
+                }
+            }
+        }
+        let mut buffers = Remap::default();
+        for &index in &attributes.order {
+            let buffer = self.accessors.attributes[index].buffer;
+            if buffer < self.accessors.buffers.len() {
+                buffers.add(buffer);
+            }
+        }
+        for &index in &textures.order {
+            let buffer = self.textures[index].buffer;
+            if buffer < self.accessors.buffers.len() {
+                buffers.add(buffer);
+            }
+        }
+
+        // Copy it all across with the new numbers.
+        let mut out = Model::new();
+        out.unit = self.unit.clone();
+        out.up_axis = self.up_axis.clone();
+        out.extras = self.extras.clone();
+        out.source = self.nodes[root]
+            .name
+            .clone()
+            .or_else(|| self.source.clone());
+
+        for &index in &nodes.order {
+            let mut node = self.nodes[index].clone();
+            node.children = self
+                .kept_children(index, finest_lod_only)
+                .into_iter()
+                .filter_map(|child| nodes.get(child))
+                .collect();
+            node.instances = node
+                .instances
+                .into_iter()
+                .filter_map(|mut instance| {
+                    instance.mesh = meshes.get(instance.mesh)?;
+                    instance.material = instance.material.and_then(|m| materials.get(m));
+                    Some(instance)
+                })
+                .collect();
+            out.nodes.push(node);
+        }
+        for &index in &meshes.order {
+            let mut mesh = self.meshes[index].clone();
+            for primitive in &mut mesh.primitives {
+                primitive.attributes = primitive
+                    .attributes
+                    .iter()
+                    .filter_map(|a| attributes.get(*a))
+                    .collect();
+                primitive.indices = primitive.indices.and_then(|i| attributes.get(i));
+                primitive.material = primitive.material.and_then(|m| materials.get(m));
+            }
+            out.meshes.push(mesh);
+        }
+        for &index in &materials.order {
+            let mut material = self.materials[index].clone();
+            let texture = |slot: &mut Option<usize>| *slot = slot.and_then(|t| textures.get(t));
+            texture(&mut material.base_color.texture);
+            texture(&mut material.metallic.texture);
+            texture(&mut material.roughness.texture);
+            texture(&mut material.emissive.texture);
+            texture(&mut material.occlusion);
+            texture(&mut material.normal);
+            texture(&mut material.emissive_texture);
+            out.materials.push(material);
+        }
+        for &index in &textures.order {
+            let mut texture = self.textures[index].clone();
+            texture.buffer = buffers.get(texture.buffer).unwrap_or_default();
+            out.textures.push(texture);
+        }
+        for &index in &attributes.order {
+            let mut attribute = self.accessors.attributes[index].clone();
+            attribute.buffer = buffers.get(attribute.buffer).unwrap_or_default();
+            out.accessors.attributes.push(attribute);
+        }
+        for &index in &buffers.order {
+            out.accessors
+                .buffers
+                .push(self.accessors.buffers[index].clone());
+        }
+
+        out.scenes[0].name = out.source.clone();
+        out.scenes[0].roots.push(0);
+        Some(out)
+    }
+
+    /// The children of `index` that [`Model::extract_subtree`] follows.
+    fn kept_children(&self, index: usize, finest_lod_only: bool) -> Vec<usize> {
+        let node = &self.nodes[index];
+        let children = node
+            .children
+            .iter()
+            .copied()
+            .filter(|c| *c < self.nodes.len());
+        let is_span = matches!(node.kind.as_deref(), Some("RangeLOD" | "LOD"));
+        if finest_lod_only && is_span {
+            let all: Vec<usize> = children.collect();
+            let finest = all
+                .iter()
+                .copied()
+                .find(|child| self.holds_geometry(*child, &mut HashSet::new()));
+            return finest.map_or(all, |child| vec![child]);
+        }
+        children.collect()
+    }
+
+    /// `true` when `index` or anything below it carries a mesh instance.
+    fn holds_geometry(&self, index: usize, seen: &mut HashSet<usize>) -> bool {
+        if !seen.insert(index) {
+            return false;
+        }
+        let Some(node) = self.nodes.get(index) else {
+            return false;
+        };
+        !node.instances.is_empty()
+            || node
+                .children
+                .iter()
+                .any(|child| self.holds_geometry(*child, seen))
+    }
+
     /// Total number of triangles across all meshes, when index counts are known.
     pub fn triangle_count(&self) -> usize {
         self.meshes
@@ -390,6 +598,33 @@ impl Model {
             .find(|attribute| attribute.name == "POSITION")
             .map(|attribute| attribute.count)
             .unwrap_or(0)
+    }
+}
+
+/// Old index to new index, numbered in the order the old ones were first met.
+#[derive(Default)]
+struct Remap {
+    map: HashMap<usize, usize>,
+    order: Vec<usize>,
+}
+
+impl Remap {
+    fn add(&mut self, old: usize) -> usize {
+        if let Some(new) = self.map.get(&old) {
+            return *new;
+        }
+        let new = self.order.len();
+        self.map.insert(old, new);
+        self.order.push(old);
+        new
+    }
+
+    fn contains(&self, old: usize) -> bool {
+        self.map.contains_key(&old)
+    }
+
+    fn get(&self, old: usize) -> Option<usize> {
+        self.map.get(&old).copied()
     }
 }
 
@@ -465,5 +700,103 @@ mod tests {
             assembly.nodes[first].children,
             assembly.nodes[second].children
         );
+    }
+
+    /// One part is copied out of an assembly with only the data it uses.
+    #[test]
+    fn a_part_is_extracted_with_only_its_own_data() {
+        use crate::model::{Attribute, BufferBlock, ComponentType};
+
+        let mut model = Model::new();
+        // Three buffers, one per mesh, and one position attribute on each.
+        let mut mesh_of = Vec::new();
+        for tag in 0..3u8 {
+            let buffer = model.accessors.buffers.len();
+            model
+                .accessors
+                .buffers
+                .push(BufferBlock::new(vec![tag; 12]));
+            let attribute = model.accessors.attributes.len();
+            model.accessors.attributes.push(Attribute {
+                name: "POSITION".to_owned(),
+                buffer,
+                offset: 0,
+                count: 1,
+                components: 3,
+                component_type: ComponentType::F32,
+                normalized: false,
+                min: None,
+                max: None,
+            });
+            mesh_of.push(model.push_mesh(Mesh {
+                primitives: vec![Primitive {
+                    attributes: vec![attribute],
+                    ..Primitive::default()
+                }],
+                ..Mesh::default()
+            }));
+        }
+        let shape = |mesh: usize| Node {
+            kind: Some("Shape".to_owned()),
+            instances: vec![Instance {
+                mesh,
+                material: None,
+                lod_bias: 0.0,
+            }],
+            ..Node::default()
+        };
+        // Part A: a range LOD with a fine and a coarse tier. Part B: one shape.
+        let fine = model.push_node(shape(mesh_of[0]));
+        let coarse = model.push_node(shape(mesh_of[1]));
+        let span = model.push_node(Node {
+            kind: Some("RangeLOD".to_owned()),
+            children: vec![fine, coarse],
+            ..Node::default()
+        });
+        let part_a = model.push_node(Node {
+            kind: Some("Part".to_owned()),
+            name: Some("A".to_owned()),
+            children: vec![span],
+            ..Node::default()
+        });
+        let other = model.push_node(shape(mesh_of[2]));
+        let part_b = model.push_node(Node {
+            kind: Some("Part".to_owned()),
+            children: vec![other],
+            ..Node::default()
+        });
+        let root = model.push_node(Node {
+            children: vec![part_a, part_b],
+            ..Node::default()
+        });
+        model.default_scene_mut().roots.push(root);
+
+        // Every tier, as the viewer holds them: both meshes of part A come along.
+        let all = model.extract_subtree(part_a, false).expect("a node");
+        assert_eq!((all.nodes.len(), all.meshes.len()), (4, 2));
+
+        // The finest tier only: one shape, one mesh, one attribute, one buffer.
+        let one = model.extract_subtree(part_a, true).expect("a node");
+        assert_eq!(one.nodes.len(), 3);
+        assert_eq!(one.meshes.len(), 1);
+        assert_eq!(one.accessors.attributes.len(), 1);
+        assert_eq!(one.accessors.buffers.len(), 1);
+        assert_eq!(one.accessors.buffers[0].bytes, vec![0u8; 12]);
+        assert_eq!(one.scenes.len(), 1);
+        assert_eq!(one.scenes[0].roots, vec![0]);
+        assert_eq!(one.source.as_deref(), Some("A"));
+        let shape = one
+            .nodes
+            .iter()
+            .find(|n| !n.instances.is_empty())
+            .expect("the shape");
+        assert_eq!(shape.instances[0].mesh, 0);
+        assert_eq!(one.meshes[0].primitives[0].attributes, vec![0]);
+
+        // Part B lands on the data of mesh 2, renumbered to 0.
+        let b = model.extract_subtree(part_b, true).expect("a node");
+        assert_eq!(b.accessors.buffers[0].bytes, vec![2u8; 12]);
+
+        assert!(model.extract_subtree(model.nodes.len(), true).is_none());
     }
 }

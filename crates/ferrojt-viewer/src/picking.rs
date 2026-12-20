@@ -1,17 +1,22 @@
-//! CPU picking: the closest visible outliner row under a viewport pixel.
+//! CPU picking: the part under a viewport pixel.
 //!
 //! The scene is small enough (a few thousand rows at most) that a plain ray /
 //! axis-aligned-box test is faster and far more robust than a GPU pass. Each row
 //! owns an [`Aabb`](ferrojt::model::Aabb) in model space; the box corners are
 //! pushed through the row's world transform and tested against the ray that
 //! [`Camera3d::unproject`] gives for the cursor.
+//!
+//! Every row is a candidate, closed branches of the outliner included. A freshly
+//! opened assembly shows only its top levels, and the parts a person wants to
+//! click sit below them. The shape the ray reaches first is then turned into the
+//! part it belongs to, see [`ViewerScene::part_of`].
 
 use kiss3d::camera::{Camera3d, OrbitCamera3d};
 use kiss3d::prelude::{Vec2, Vec3};
 
 use crate::scene::ViewerScene;
 
-/// The row whose geometry the ray hits first, or `None` for empty space.
+/// The part whose geometry the ray hits first, or `None` for empty space.
 ///
 /// `cursor` and `size` are in the same (physical) pixels as
 /// [`Window::size`](kiss3d::Window::size), which is what
@@ -28,10 +33,11 @@ pub fn pick(
     }
 
     let mut best: Option<(f32, usize)> = None;
-    for id in scene.visible_rows() {
+    for row in scene.rows() {
+        let id = row.id;
         // A row without a shape has nothing to hit, and a row hidden by its own
-        // or an ancestor's eye toggle is not drawn either — `visible_rows` only
-        // filters the collapsed branches of the outliner.
+        // or an ancestor's eye toggle, or a level-of-detail tier that is not
+        // the one on screen, is not drawn either.
         if !scene.is_drawn(id) {
             continue;
         }
@@ -47,7 +53,7 @@ pub fn pick(
         }
     }
 
-    best.map(|(_, id)| id)
+    best.map(|(_, id)| scene.part_of(id))
 }
 
 /// Ray / axis-aligned-box intersection, returning the nearest positive entry
